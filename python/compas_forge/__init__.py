@@ -24,6 +24,7 @@ from compas_forge._core import (
     check_swept_collision_cached_native,
     check_swept_collision_cached_batch_native,
     verify_clearance_cached_batch_native,
+    verify_clearance_cached_batch_summary_native,
 )
 from compas_forge.reporter import generate_html_report
 
@@ -67,6 +68,7 @@ __all__ = [
     "sweep_compas_fab_cell_trajectory",
     "prepare_compas_fab_cell",
     "verify_clearance_cached_batch_poses",
+    "verify_clearance_cached_batch_summary",
     "validate_compas_fab_trajectory",
     "assembly_contacts",
     "compas_mesh_to_buffers",
@@ -238,6 +240,37 @@ def verify_clearance_cached_batch_poses(
     return verify_clearance_cached_batch_native(
         packed, clearance, numerical_margin, time_tolerance, max_evaluations, parallel, solid,
         clearance_offsets, solid_rule, broadphase,
+    )
+
+
+def verify_clearance_cached_batch_summary(
+    queries, clearance, numerical_margin=1e-8, time_tolerance=1e-5,
+    max_evaluations=4096, parallel=True, solid=False,
+    clearance_offsets=None,
+    solid_rule="single_shell",
+    broadphase=True,
+    max_witness_indices=256,
+):
+    """Low-allocation summary reduction over cached rigid-sweep clearance checks.
+
+    Returns aggregate counts, evaluation statistics, worst witnessed distance,
+    compact ``status_codes`` (0=clear, 1=violation, 2=unknown), and bounded
+    violation/unknown index lists without allocating one Python dict per query.
+    """
+    if not isinstance(solid, bool):
+        raise TypeError("solid must be a bool")
+    if not isinstance(parallel, bool):
+        raise TypeError("parallel must be a bool")
+    if not isinstance(broadphase, bool):
+        raise TypeError("broadphase must be a bool")
+    packed = [
+        (str(a), _coerce_pose(a0), _coerce_pose(a1),
+         str(b), _coerce_pose(b0), _coerce_pose(b1))
+        for a, a0, a1, b, b0, b1 in queries
+    ]
+    return verify_clearance_cached_batch_summary_native(
+        packed, clearance, numerical_margin, time_tolerance, max_evaluations, parallel, solid,
+        clearance_offsets, solid_rule, broadphase, max_witness_indices,
     )
 
 

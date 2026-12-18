@@ -98,3 +98,23 @@ def test_clearance_detects_rotation_only_interior_violation():
 def test_clearance_rejects_invalid_policy_even_for_empty_batch(kwargs):
     with pytest.raises(ValueError):
         forge.verify_clearance_cached_batch_poses([],**kwargs)
+
+
+def test_clearance_summary_matches_batch_results(retained_boxes):
+    a, b = retained_boxes
+    fixed = pose()
+    queries = [
+        (a, pose(2.0), pose(1.5), b, fixed, fixed),
+        (a, pose(1.5), pose(1.05), b, fixed, fixed),
+        (a, pose(1.3), pose(1.15), b, fixed, fixed),
+    ]
+    rows = forge.verify_clearance_cached_batch_poses(queries, 0.2, parallel=True)
+    summary = forge.verify_clearance_cached_batch_summary(queries, 0.2, parallel=True)
+    assert summary['total'] == len(rows)
+    assert summary['clear_count'] == sum(1 for r in rows if r['status'] == 'clear')
+    assert summary['violation_count'] == sum(1 for r in rows if r['status'] == 'violation')
+    assert summary['unknown_count'] == sum(1 for r in rows if r['status'] == 'unknown')
+    assert summary['search_strategy'] == 'best_first'
+    expected_codes = bytes({'clear': 0, 'violation': 1, 'unknown': 2}[r['status']] for r in rows)
+    assert bytes(summary['status_codes']) == expected_codes
+    assert summary['total_distance_evaluations'] == sum(r['distance_evaluations'] for r in rows)

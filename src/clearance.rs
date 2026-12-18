@@ -3,6 +3,8 @@
 //! A clear result is conditional on the caller's numerical-error allowance.
 
 use super::*;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 struct ClearanceResult {
     status: &'static str,
@@ -13,6 +15,57 @@ struct ClearanceResult {
     unresolved: Option<(f64, f64)>,
     speed_bound: f64,
     initial_solid_relationship: Option<&'static str>,
+}
+
+/// Min-heap entry ordered by the interval's sound lower bound on clearance distance.
+/// Ties break deterministically by earliest `lo`, then narrowest `hi`.
+#[derive(Copy, Clone, Debug)]
+struct IntervalCandidate {
+    priority_bits: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl IntervalCandidate {
+    fn new(priority: f64, lo: f64, hi: f64) -> Self {
+        let safe_priority = if priority.is_finite() {
+            priority
+        } else {
+            f64::NEG_INFINITY
+        };
+        Self {
+            priority_bits: safe_priority,
+            lo,
+            hi,
+        }
+    }
+}
+
+impl PartialEq for IntervalCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority_bits.to_bits() == other.priority_bits.to_bits()
+            && self.lo.to_bits() == other.lo.to_bits()
+            && self.hi.to_bits() == other.hi.to_bits()
+    }
+}
+
+impl Eq for IntervalCandidate {}
+
+impl PartialOrd for IntervalCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IntervalCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order turns BinaryHeap into a deterministic min-heap on lower bound.
+        other
+            .priority_bits
+            .total_cmp(&self.priority_bits)
+            .then_with(|| other.lo.total_cmp(&self.lo))
+            .then_with(|| other.hi.total_cmp(&self.hi))
+    }
 }
 
 fn angular_distance(start: &Pose, end: &Pose) -> f64 {
@@ -100,8 +153,10 @@ fn verify(
             return Ok(result);
         }
     }
-    let mut stack = vec![(0.0, 1.0)];
-    while let Some((lo, hi)) = stack.pop() {
+    let mut heap = BinaryHeap::new();
+    heap.push(IntervalCandidate::new(f64::NEG_INFINITY, 0.0, 1.0));
+    while let Some(candidate) = heap.pop() {
+        let (lo, hi) = (candidate.lo, candidate.hi);
         if result.evaluations >= max_evaluations {
             result.status = "unknown";
             result.reason = "evaluation_budget_exhausted";
@@ -130,7 +185,8 @@ fn verify(
             result.unresolved = None;
             return Ok(result);
         }
-        let lower_bound = d - numerical_margin - speed_bound * (hi - lo) * 0.5;
+        let half_dt = (hi - lo) * 0.5;
+        let lower_bound = d - numerical_margin - speed_bound * half_dt;
         if lower_bound > clearance {
             continue;
         }
@@ -140,9 +196,10 @@ fn verify(
             result.unresolved.get_or_insert((lo, hi));
             continue;
         }
-        // Depth-first chronological traversal has bounded stack size and stable output.
-        stack.push((mid, hi));
-        stack.push((lo, mid));
+        // Best-first priority: child lower bound is tightened by one step closer to parent midpoint.
+        let child_priority = d - numerical_margin - speed_bound * (half_dt * 0.5);
+        heap.push(IntervalCandidate::new(child_priority, lo, mid));
+        heap.push(IntervalCandidate::new(child_priority, mid, hi));
     }
     Ok(result)
 }
@@ -260,7 +317,243 @@ pub(super) fn verify_clearance_cached_batch_native(
                 },
             )?;
             out.set_item("numerical_error_bound_proven", false)?;
+            out.set_item("search_strategy", "best_first")?;
             Ok(out.unbind())
         })
         .collect()
+}
+
+/// Low-allocation batch reduction for large stochastic clearance sweeps (e.g., 10k-100k paths).
+/// Avoids constructing per-query Python dicts inside the GIL-free Rayon pass.
+#[pyfunction(signature = (queries, clearance, numerical_margin=1e-8, time_tolerance=1e-5, max_evaluations=4096, parallel=true, solid=false, clearance_offsets=None, solid_rule="single_shell", broadphase=true, max_witness_indices=256))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_clearance_cached_batch_summary_native(
+    py: Python<'_>,
+    queries: Vec<CachedSweepInput>,
+    clearance: f64,
+    numerical_margin: f64,
+    time_tolerance: f64,
+    max_evaluations: usize,
+    parallel: bool,
+    solid: bool,
+    clearance_offsets: Option<Vec<f64>>,
+    solid_rule: &str,
+    broadphase: bool,
+    max_witness_indices: usize,
+) -> PyResult<Py<PyDict>> {
+    let even_odd = match solid_rule {
+        "single_shell" => false,
+        "even_odd" if solid => true,
+        _ => {
+            return Err(PyValueError::new_err(
+                "solid_rule must be single_shell, or even_odd with solid=True",
+            ))
+        }
+    };
+    if !clearance.is_finite() || clearance <= 0.0 {
+        return Err(PyValueError::new_err(
+            "clearance must be finite and positive",
+        ));
+    }
+    if !numerical_margin.is_finite() || numerical_margin < 0.0 {
+        return Err(PyValueError::new_err(
+            "numerical_margin must be finite and nonnegative",
+        ));
+    }
+    if !time_tolerance.is_finite() || time_tolerance <= 0.0 || time_tolerance > 1.0 {
+        return Err(PyValueError::new_err("time_tolerance must be in (0, 1]"));
+    }
+    if max_evaluations == 0 {
+        return Err(PyValueError::new_err("max_evaluations must be positive"));
+    }
+    let total = queries.len();
+    let offsets = clearance_offsets.unwrap_or_else(|| vec![0.0; total]);
+    if offsets.len() != total
+        || offsets
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0 || !(clearance + v).is_finite())
+    {
+        return Err(PyValueError::new_err(
+            "clearance_offsets must contain one finite nonnegative offset per query, without overflow",
+        ));
+    }
+    let prepared = prepare_cached_sweeps(queries)?;
+    let execute = |(q, offset): (&PreparedCachedSweep, &f64)| {
+        verify(
+            q,
+            clearance + offset,
+            numerical_margin,
+            time_tolerance,
+            max_evaluations,
+            solid,
+            even_odd,
+            broadphase,
+        )
+    };
+    let results = py.detach(|| {
+        if parallel {
+            prepared
+                .par_iter()
+                .zip(offsets.par_iter())
+                .map(execute)
+                .collect::<PyResult<Vec<_>>>()
+        } else {
+            prepared
+                .iter()
+                .zip(offsets.iter())
+                .map(execute)
+                .collect::<PyResult<Vec<_>>>()
+        }
+    })?;
+
+    let mut clear_count = 0usize;
+    let mut violation_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut broadphase_rejected_count = 0usize;
+    let mut total_evals = 0usize;
+    let mut max_evals = 0usize;
+    let mut min_witness_distance: Option<f64> = None;
+    let mut worst_query_index: Option<usize> = None;
+    let mut status_codes = Vec::with_capacity(total);
+    let mut violation_indices = Vec::new();
+    let mut unknown_indices = Vec::new();
+
+    for (idx, r) in results.into_iter().enumerate() {
+        total_evals += r.evaluations;
+        if r.evaluations > max_evals {
+            max_evals = r.evaluations;
+        }
+        if r.reason == "swept_aabb_separation_under_error_assumption" {
+            broadphase_rejected_count += 1;
+        }
+        match r.status {
+            "clear" => {
+                clear_count += 1;
+                status_codes.push(0u8);
+            }
+            "violation" => {
+                violation_count += 1;
+                status_codes.push(1u8);
+                if violation_indices.len() < max_witness_indices {
+                    violation_indices.push(idx);
+                }
+                if let Some(d) = r.witness_distance {
+                    if min_witness_distance.is_none_or(|cur| d < cur) {
+                        min_witness_distance = Some(d);
+                        worst_query_index = Some(idx);
+                    }
+                }
+            }
+            _ => {
+                unknown_count += 1;
+                status_codes.push(2u8);
+                if unknown_indices.len() < max_witness_indices {
+                    unknown_indices.push(idx);
+                }
+            }
+        }
+    }
+
+    let mean_evals = if total > 0 {
+        total_evals as f64 / total as f64
+    } else {
+        0.0
+    };
+    let out = PyDict::new(py);
+    out.set_item("total", total)?;
+    out.set_item("clear_count", clear_count)?;
+    out.set_item("violation_count", violation_count)?;
+    out.set_item("unknown_count", unknown_count)?;
+    out.set_item("broadphase_rejected_count", broadphase_rejected_count)?;
+    out.set_item("total_distance_evaluations", total_evals)?;
+    out.set_item("max_distance_evaluations", max_evals)?;
+    out.set_item("mean_distance_evaluations", mean_evals)?;
+    out.set_item("min_witness_distance", min_witness_distance)?;
+    out.set_item("worst_query_index", worst_query_index)?;
+    out.set_item("status_codes", status_codes)?;
+    out.set_item("violation_indices", violation_indices)?;
+    out.set_item("unknown_indices", unknown_indices)?;
+    out.set_item("method", "lipschitz_interval_subdivision")?;
+    out.set_item("search_strategy", "best_first")?;
+    out.set_item("numerical_error_bound_proven", false)?;
+    Ok(out.unbind())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_cube_mesh() -> Arc<RegisteredMesh> {
+        let vertices = vec![
+            Vector::new(-0.5, -0.5, -0.5),
+            Vector::new(0.5, -0.5, -0.5),
+            Vector::new(0.5, 0.5, -0.5),
+            Vector::new(-0.5, 0.5, -0.5),
+            Vector::new(-0.5, -0.5, 0.5),
+            Vector::new(0.5, -0.5, 0.5),
+            Vector::new(0.5, 0.5, 0.5),
+            Vector::new(-0.5, 0.5, 0.5),
+        ];
+        let triangles = vec![
+            [0, 3, 2],
+            [0, 2, 1],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        Arc::new(RegisteredMesh {
+            origin_radius: (0.75f64).sqrt(),
+            local_bounds: ([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]),
+            solid_issue: OnceLock::new(),
+            solid_representatives: OnceLock::new(),
+            mesh: TriMesh::new(vertices, triangles).unwrap(),
+        })
+    }
+
+    #[test]
+    fn best_first_heap_orders_lowest_bound_first() {
+        let mut h = BinaryHeap::new();
+        h.push(IntervalCandidate::new(0.5, 0.0, 0.5));
+        h.push(IntervalCandidate::new(0.1, 0.5, 1.0));
+        h.push(IntervalCandidate::new(f64::NAN, 0.25, 0.75));
+        assert_eq!(h.pop().unwrap().lo, 0.25);
+        assert_eq!(h.pop().unwrap().lo, 0.5);
+        assert_eq!(h.pop().unwrap().lo, 0.0);
+    }
+
+    #[test]
+    fn best_first_detects_late_violation_and_verifies_clear() {
+        let cube = unit_cube_mesh();
+        let fixed = Pose::identity();
+        // Moves near the obstacle around t=0.90 where clearance drops below 0.2.
+        let late_hit = PreparedCachedSweep {
+            mesh1: Arc::clone(&cube),
+            pose1_start: Pose::from_parts(Vector::new(1.5, 0.0, 0.0), Rotation::IDENTITY),
+            pose1_end: Pose::from_parts(Vector::new(1.05, 0.0, 0.0), Rotation::IDENTITY),
+            mesh2: Arc::clone(&cube),
+            pose2_start: fixed,
+            pose2_end: fixed,
+        };
+        let r = verify(&late_hit, 0.2, 1e-8, 1e-5, 256, false, false, true).unwrap();
+        assert_eq!(r.status, "violation");
+        assert!(r.evaluations <= 16, "expected tight evaluation count, got {}", r.evaluations);
+
+        let clear = PreparedCachedSweep {
+            mesh1: Arc::clone(&cube),
+            pose1_start: Pose::from_parts(Vector::new(2.0, 0.0, 0.0), Rotation::IDENTITY),
+            pose1_end: Pose::from_parts(Vector::new(1.5, 0.0, 0.0), Rotation::IDENTITY),
+            mesh2: Arc::clone(&cube),
+            pose2_start: fixed,
+            pose2_end: fixed,
+        };
+        let rc = verify(&clear, 0.2, 1e-8, 1e-5, 256, false, false, true).unwrap();
+        assert_eq!(rc.status, "clear");
+    }
 }

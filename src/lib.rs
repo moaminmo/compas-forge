@@ -2185,6 +2185,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         clearance::verify_clearance_cached_batch_native,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        clearance::verify_clearance_cached_batch_summary_native,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(validate_compas_json, m)?)?;
     m.add_function(wrap_pyfunction!(fix_mesh_json, m)?)?;
     m.add_function(wrap_pyfunction!(run_preflight_json, m)?)?;
