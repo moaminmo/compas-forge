@@ -28,7 +28,7 @@ from compas_forge._core import (
 )
 from compas_forge.reporter import generate_html_report
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # COMPAS plugin discovery metadata for supported CPython hosts.
 # The PyO3 extension cannot be imported by Rhino's legacy IronPython runtime.

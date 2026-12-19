@@ -19,7 +19,13 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15-intel, macos-latest]
         # Keep explicit wheels for Rhino 8 (cp39) and Rhino 9 (cp313).
         python: ["3.9", "3.11", "3.13", "3.14"]
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"
         include:
+          - os: ubuntu-24.04
+            python: "3.9"
+            target: x86_64
           - os: ubuntu-latest
             target: x86_64
           - os: windows-latest

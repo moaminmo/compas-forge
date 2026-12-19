@@ -543,7 +543,11 @@ mod tests {
         };
         let r = verify(&late_hit, 0.2, 1e-8, 1e-5, 256, false, false, true).unwrap();
         assert_eq!(r.status, "violation");
-        assert!(r.evaluations <= 16, "expected tight evaluation count, got {}", r.evaluations);
+        assert!(
+            r.evaluations <= 16,
+            "expected tight evaluation count, got {}",
+            r.evaluations
+        );
 
         let clear = PreparedCachedSweep {
             mesh1: Arc::clone(&cube),

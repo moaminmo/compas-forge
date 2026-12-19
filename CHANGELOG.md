@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased — local presentation hardening
+## 0.5.0 — 2026-12-19
+
+- Replaced DFS interval traversal in `src/clearance.rs` with deterministic
+  best-first `BinaryHeap` refinement ordered by each interval's sound lower
+  bound (`search_strategy: "best_first"`).
+- Added zero-per-query-dict GIL-free batch reduction
+  `verify_clearance_cached_batch_summary` /
+  `verify_clearance_cached_batch_summary_native` returning aggregate
+  `clear`/`violation`/`unknown` counts, evaluation metrics, compact
+  `status_codes` bytes, and bounded witness index lists.
+- Added Rust and Python regression tests covering heap ordering, late-path
+  violation detection, and summary-to-batch equivalence.
+- Pinned `ubuntu-24.04` for Python 3.9 CI and wheel builds so Rhino 8 (`cp39`)
+  coverage continues after `ubuntu-latest` moved to Ubuntu 26.04.
+
+## 0.4.0 — 2026-10-08
 
 - Publication CI fixes: use Maturin's extension-build environment instead of
   unconditional PyO3 extension-module linking, and request each manylinux
