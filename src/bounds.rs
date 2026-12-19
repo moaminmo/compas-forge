@@ -1,49 +1,69 @@
-//! Endpoint AABBs inflated by the rigid arc/chord deviation.
-//! In exact arithmetic: ||x(t)-lerp(x(0),x(1),t)|| <= r*theta^2/8.
+//! Swept endpoint AABBs via OBB projection inflated by rigid arc/chord deviation.
+//! In exact arithmetic: ||x(t) - lerp(x(0), x(1), t)|| <= r * theta^2 / 8.
 //! Floating-point padding is defensive, not an interval-arithmetic certificate.
 use super::*;
+
+#[inline]
+fn obb_world_half_extents(rotation: &Rotation, local_half: Vector) -> Vector {
+    // Rotating the unit axes yields the columns of R without allocating a matrix.
+    let cx = rotation.mul_vec3(Vector::new(1.0, 0.0, 0.0));
+    let cy = rotation.mul_vec3(Vector::new(0.0, 1.0, 0.0));
+    let cz = rotation.mul_vec3(Vector::new(0.0, 0.0, 1.0));
+    Vector::new(
+        cx[0].abs() * local_half[0] + cy[0].abs() * local_half[1] + cz[0].abs() * local_half[2],
+        cx[1].abs() * local_half[0] + cy[1].abs() * local_half[1] + cz[1].abs() * local_half[2],
+        cx[2].abs() * local_half[0] + cy[2].abs() * local_half[1] + cz[2].abs() * local_half[2],
+    )
+}
 
 pub(super) fn swept_endpoint_bounds(
     mesh: &RegisteredMesh,
     start: &Pose,
     end: &Pose,
 ) -> ([f64; 3], [f64; 3]) {
-    let mut delta = (end.rotation * start.rotation.conjugate()).normalize();
-    if delta.w < 0.0 {
-        delta = -delta;
-    }
-    let theta = delta.to_scaled_axis().length();
+    let lo_v = Vector::from_array(mesh.local_bounds.0);
+    let hi_v = Vector::from_array(mesh.local_bounds.1);
+    let local_center = (lo_v + hi_v) * 0.5;
+    let local_half = (hi_v - lo_v) * 0.5;
+
+    let same_rotation = start.rotation == end.rotation;
+    let theta = if same_rotation {
+        0.0
+    } else {
+        let mut delta = (end.rotation * start.rotation.conjugate()).normalize();
+        if delta.w < 0.0 {
+            delta = -delta;
+        }
+        delta.to_scaled_axis().length()
+    };
+
     let scale = mesh.origin_radius + start.translation.length() + end.translation.length() + 1.0;
-    let padding = mesh.origin_radius * theta * theta / 8.0 + 128.0 * f64::EPSILON * scale;
-    // Overflow or invalid intermediate arithmetic must not reject a pair.
+    let arc_pad = if same_rotation {
+        0.0
+    } else {
+        mesh.origin_radius * theta * theta * 0.125
+    };
+    let padding = arc_pad + 128.0 * f64::EPSILON * scale;
     if !padding.is_finite() {
         return ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]);
     }
-    let mut mins = [f64::INFINITY; 3];
-    let mut maxs = [f64::NEG_INFINITY; 3];
-    for bits in 0..8 {
-        let corner = Vector::from_array(std::array::from_fn(|i| {
-            if bits & (1 << i) == 0 {
-                mesh.local_bounds.0[i]
-            } else {
-                mesh.local_bounds.1[i]
-            }
-        }));
-        for pose in [start, end] {
-            let p = pose.rotation.mul_vec3(corner) + pose.translation;
-            if !p.is_finite() {
-                return ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]);
-            }
-            for i in 0..3 {
-                mins[i] = mins[i].min(p[i]);
-                maxs[i] = maxs[i].max(p[i]);
-            }
-        }
+
+    let c0 = start.rotation.mul_vec3(local_center) + start.translation;
+    let h0 = obb_world_half_extents(&start.rotation, local_half);
+    let (c1, h1) = if same_rotation {
+        (end.rotation.mul_vec3(local_center) + end.translation, h0)
+    } else {
+        (
+            end.rotation.mul_vec3(local_center) + end.translation,
+            obb_world_half_extents(&end.rotation, local_half),
+        )
+    };
+    if !c0.is_finite() || !h0.is_finite() || !c1.is_finite() || !h1.is_finite() {
+        return ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]);
     }
-    for i in 0..3 {
-        mins[i] -= padding;
-        maxs[i] += padding;
-    }
+
+    let mins = std::array::from_fn(|i| (c0[i] - h0[i]).min(c1[i] - h1[i]) - padding);
+    let maxs = std::array::from_fn(|i| (c0[i] + h0[i]).max(c1[i] + h1[i]) + padding);
     (mins, maxs)
 }
 

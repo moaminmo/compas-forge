@@ -76,6 +76,16 @@ fn angular_distance(start: &Pose, end: &Pose) -> f64 {
     delta.to_scaled_axis().length()
 }
 
+fn parse_search_strategy(name: &str) -> PyResult<bool> {
+    match name {
+        "best_first" => Ok(true),
+        "dfs" => Ok(false),
+        _ => Err(PyValueError::new_err(
+            "search_strategy must be 'best_first' or 'dfs'",
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify(
     query: &PreparedCachedSweep,
@@ -86,6 +96,7 @@ fn verify(
     solid: bool,
     even_odd: bool,
     broadphase: bool,
+    best_first: bool,
 ) -> PyResult<ClearanceResult> {
     let motion_a = rigid_motion(&query.pose1_start, &query.pose1_end);
     let motion_b = rigid_motion(&query.pose2_start, &query.pose2_end);
@@ -154,9 +165,21 @@ fn verify(
         }
     }
     let mut heap = BinaryHeap::new();
-    heap.push(IntervalCandidate::new(f64::NEG_INFINITY, 0.0, 1.0));
-    while let Some(candidate) = heap.pop() {
-        let (lo, hi) = (candidate.lo, candidate.hi);
+    let mut stack = Vec::new();
+    if best_first {
+        heap.push(IntervalCandidate::new(f64::NEG_INFINITY, 0.0, 1.0));
+    } else {
+        stack.push((0.0, 1.0));
+    }
+    loop {
+        let next = if best_first {
+            heap.pop().map(|c| (c.lo, c.hi))
+        } else {
+            stack.pop()
+        };
+        let Some((lo, hi)) = next else {
+            break;
+        };
         if result.evaluations >= max_evaluations {
             result.status = "unknown";
             result.reason = "evaluation_budget_exhausted";
@@ -181,7 +204,6 @@ fn verify(
             result.reason = "sample_below_clearance_under_error_assumption";
             result.witness_time = Some(mid);
             result.witness_distance = Some(d);
-            // This is a sampled witness, deliberately not called first impact.
             result.unresolved = None;
             return Ok(result);
         }
@@ -196,16 +218,20 @@ fn verify(
             result.unresolved.get_or_insert((lo, hi));
             continue;
         }
-        // Best-first priority: child lower bound is tightened by one step closer to parent midpoint.
-        let child_priority = d - numerical_margin - speed_bound * (half_dt * 0.5);
-        heap.push(IntervalCandidate::new(child_priority, lo, mid));
-        heap.push(IntervalCandidate::new(child_priority, mid, hi));
+        if best_first {
+            let child_priority = d - numerical_margin - speed_bound * (half_dt * 0.5);
+            heap.push(IntervalCandidate::new(child_priority, lo, mid));
+            heap.push(IntervalCandidate::new(child_priority, mid, hi));
+        } else {
+            stack.push((mid, hi));
+            stack.push((lo, mid));
+        }
     }
     Ok(result)
 }
 
-#[pyfunction(signature = (queries, clearance, numerical_margin=1e-8, time_tolerance=1e-5, max_evaluations=4096, parallel=true, solid=false, clearance_offsets=None, solid_rule="single_shell", broadphase=true))]
-#[allow(clippy::too_many_arguments)] // Preserve the public Python keyword policy.
+#[pyfunction(signature = (queries, clearance, numerical_margin=1e-8, time_tolerance=1e-5, max_evaluations=4096, parallel=true, solid=false, clearance_offsets=None, solid_rule="single_shell", broadphase=true, search_strategy="best_first"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_clearance_cached_batch_native(
     py: Python<'_>,
     queries: Vec<CachedSweepInput>,
@@ -218,7 +244,9 @@ pub(super) fn verify_clearance_cached_batch_native(
     clearance_offsets: Option<Vec<f64>>,
     solid_rule: &str,
     broadphase: bool,
+    search_strategy: &str,
 ) -> PyResult<Vec<Py<PyDict>>> {
+    let best_first = parse_search_strategy(search_strategy)?;
     let even_odd = match solid_rule {
         "single_shell" => false,
         "even_odd" if solid => true,
@@ -265,6 +293,7 @@ pub(super) fn verify_clearance_cached_batch_native(
             solid,
             even_odd,
             broadphase,
+            best_first,
         )
     };
     let results = py.detach(|| {
@@ -317,15 +346,14 @@ pub(super) fn verify_clearance_cached_batch_native(
                 },
             )?;
             out.set_item("numerical_error_bound_proven", false)?;
-            out.set_item("search_strategy", "best_first")?;
+            out.set_item("search_strategy", search_strategy)?;
             Ok(out.unbind())
         })
         .collect()
 }
 
-/// Low-allocation batch reduction for large stochastic clearance sweeps (e.g., 10k-100k paths).
-/// Avoids constructing per-query Python dicts inside the GIL-free Rayon pass.
-#[pyfunction(signature = (queries, clearance, numerical_margin=1e-8, time_tolerance=1e-5, max_evaluations=4096, parallel=true, solid=false, clearance_offsets=None, solid_rule="single_shell", broadphase=true, max_witness_indices=256))]
+/// Low-allocation batch reduction for large clearance sweeps without per-query dicts.
+#[pyfunction(signature = (queries, clearance, numerical_margin=1e-8, time_tolerance=1e-5, max_evaluations=4096, parallel=true, solid=false, clearance_offsets=None, solid_rule="single_shell", broadphase=true, max_witness_indices=256, search_strategy="best_first", include_status_codes=true))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_clearance_cached_batch_summary_native(
     py: Python<'_>,
@@ -340,7 +368,10 @@ pub(super) fn verify_clearance_cached_batch_summary_native(
     solid_rule: &str,
     broadphase: bool,
     max_witness_indices: usize,
+    search_strategy: &str,
+    include_status_codes: bool,
 ) -> PyResult<Py<PyDict>> {
+    let best_first = parse_search_strategy(search_strategy)?;
     let even_odd = match solid_rule {
         "single_shell" => false,
         "even_odd" if solid => true,
@@ -388,6 +419,7 @@ pub(super) fn verify_clearance_cached_batch_summary_native(
             solid,
             even_odd,
             broadphase,
+            best_first,
         )
     };
     let results = py.detach(|| {
@@ -414,7 +446,11 @@ pub(super) fn verify_clearance_cached_batch_summary_native(
     let mut max_evals = 0usize;
     let mut min_witness_distance: Option<f64> = None;
     let mut worst_query_index: Option<usize> = None;
-    let mut status_codes = Vec::with_capacity(total);
+    let mut status_codes = if include_status_codes {
+        Vec::with_capacity(total)
+    } else {
+        Vec::new()
+    };
     let mut violation_indices = Vec::new();
     let mut unknown_indices = Vec::new();
 
@@ -429,16 +465,25 @@ pub(super) fn verify_clearance_cached_batch_summary_native(
         match r.status {
             "clear" => {
                 clear_count += 1;
-                status_codes.push(0u8);
+                if include_status_codes {
+                    status_codes.push(0u8);
+                }
             }
             "violation" => {
                 violation_count += 1;
-                status_codes.push(1u8);
+                if include_status_codes {
+                    status_codes.push(1u8);
+                }
                 if violation_indices.len() < max_witness_indices {
                     violation_indices.push(idx);
                 }
                 if let Some(d) = r.witness_distance {
-                    if min_witness_distance.is_none_or(|cur| d < cur) {
+                    let is_worse = match (min_witness_distance, worst_query_index) {
+                        (None, _) => true,
+                        (Some(cur), Some(wi)) => d < cur || (d == cur && idx < wi),
+                        (Some(cur), None) => d < cur,
+                    };
+                    if is_worse {
                         min_witness_distance = Some(d);
                         worst_query_index = Some(idx);
                     }
@@ -446,7 +491,9 @@ pub(super) fn verify_clearance_cached_batch_summary_native(
             }
             _ => {
                 unknown_count += 1;
-                status_codes.push(2u8);
+                if include_status_codes {
+                    status_codes.push(2u8);
+                }
                 if unknown_indices.len() < max_witness_indices {
                     unknown_indices.push(idx);
                 }
@@ -474,7 +521,7 @@ pub(super) fn verify_clearance_cached_batch_summary_native(
     out.set_item("violation_indices", violation_indices)?;
     out.set_item("unknown_indices", unknown_indices)?;
     out.set_item("method", "lipschitz_interval_subdivision")?;
-    out.set_item("search_strategy", "best_first")?;
+    out.set_item("search_strategy", search_strategy)?;
     out.set_item("numerical_error_bound_proven", false)?;
     Ok(out.unbind())
 }
@@ -541,13 +588,15 @@ mod tests {
             pose2_start: fixed,
             pose2_end: fixed,
         };
-        let r = verify(&late_hit, 0.2, 1e-8, 1e-5, 256, false, false, true).unwrap();
+        let r = verify(&late_hit, 0.2, 1e-8, 1e-5, 256, false, false, true, true).unwrap();
         assert_eq!(r.status, "violation");
         assert!(
             r.evaluations <= 16,
             "expected tight evaluation count, got {}",
             r.evaluations
         );
+        let r_dfs = verify(&late_hit, 0.2, 1e-8, 1e-5, 256, false, false, true, false).unwrap();
+        assert_eq!(r_dfs.status, "violation");
 
         let clear = PreparedCachedSweep {
             mesh1: Arc::clone(&cube),
@@ -557,7 +606,9 @@ mod tests {
             pose2_start: fixed,
             pose2_end: fixed,
         };
-        let rc = verify(&clear, 0.2, 1e-8, 1e-5, 256, false, false, true).unwrap();
+        let rc = verify(&clear, 0.2, 1e-8, 1e-5, 256, false, false, true, true).unwrap();
         assert_eq!(rc.status, "clear");
+        let rc_dfs = verify(&clear, 0.2, 1e-8, 1e-5, 256, false, false, true, false).unwrap();
+        assert_eq!(rc_dfs.status, "clear");
     }
 }

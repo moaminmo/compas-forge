@@ -118,3 +118,16 @@ def test_clearance_summary_matches_batch_results(retained_boxes):
     expected_codes = bytes({'clear': 0, 'violation': 1, 'unknown': 2}[r['status']] for r in rows)
     assert bytes(summary['status_codes']) == expected_codes
     assert summary['total_distance_evaluations'] == sum(r['distance_evaluations'] for r in rows)
+
+    dfs = forge.verify_clearance_cached_batch_summary(
+        queries, 0.2, parallel=True, search_strategy='dfs', include_status_codes=False
+    )
+    assert dfs['search_strategy'] == 'dfs'
+    assert dfs['clear_count'] == summary['clear_count']
+    assert dfs['violation_count'] == summary['violation_count']
+    assert dfs['unknown_count'] == summary['unknown_count']
+    assert dfs['violation_indices'] == summary['violation_indices']
+    assert bytes(dfs['status_codes']) == b''
+
+    with pytest.raises(ValueError):
+        forge.verify_clearance_cached_batch_summary([], 0.2, search_strategy='invalid')

@@ -4,4 +4,7 @@ type: software
 title: "COMPAS Forge: Mesh diagnostics and fabrication preflight"
 authors:
   - name: "Mohammad Amin Moradi"
+version: "0.6.0"
+date-released: "2026-12-19"
+repository-code: "https://github.com/moaminmo/compas-forge"
 license: MIT

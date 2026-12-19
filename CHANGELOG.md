@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 — 2026-12-19
+
+- Replaced the 8-corner endpoint transform loop in `src/bounds.rs` with OBB-to-AABB
+  projection (`|R| * local_half`) and a pure-translation fast path that skips arc
+  padding and redundant rotation work when start and end rotations match.
+- Exposed `search_strategy` (`"best_first"` default or `"dfs"`) on
+  `verify_clearance_cached_batch_poses` and `verify_clearance_cached_batch_summary`
+  for reproducible traversal comparisons.
+- Added `include_status_codes=True` to `verify_clearance_cached_batch_summary` so
+  callers that only need aggregate counts and bounded witness indices can skip
+  allocating the per-query status byte vector.
+- Made `worst_query_index` tie-breaking deterministic (smallest query index on equal
+  witnessed distance).
+- Rewrote `README.md` around current `0.6.0` APIs, removing stale `0.4.0` links and
+  duplicated sections. Updated `CITATION.cff` release metadata.
+
 ## 0.5.0 — 2026-12-19
 
 - Replaced DFS interval traversal in `src/clearance.rs` with deterministic

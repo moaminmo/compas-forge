@@ -28,7 +28,7 @@ from compas_forge._core import (
 )
 from compas_forge.reporter import generate_html_report
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 # COMPAS plugin discovery metadata for supported CPython hosts.
 # The PyO3 extension cannot be imported by Rhino's legacy IronPython runtime.
@@ -212,6 +212,7 @@ def verify_clearance_cached_batch_poses(
     clearance_offsets=None,
     solid_rule="single_shell",
     broadphase=True,
+    search_strategy="best_first",
 ):
     """Check surface clearance for cached rigid sweeps; return clear/violation/unknown.
 
@@ -225,6 +226,7 @@ def verify_clearance_cached_batch_poses(
     The reported clearance is the effective threshold including that allowance.
     solid_rule='even_odd' permits disjoint/nested embedded closed shells with
     alternating material/void nesting. This is NOT union of overlapping solids.
+    search_strategy selects 'best_first' (default min-heap) or 'dfs'.
     """
     if not isinstance(solid, bool):
         raise TypeError("solid must be a bool")
@@ -239,7 +241,7 @@ def verify_clearance_cached_batch_poses(
     ]
     return verify_clearance_cached_batch_native(
         packed, clearance, numerical_margin, time_tolerance, max_evaluations, parallel, solid,
-        clearance_offsets, solid_rule, broadphase,
+        clearance_offsets, solid_rule, broadphase, search_strategy,
     )
 
 
@@ -250,12 +252,15 @@ def verify_clearance_cached_batch_summary(
     solid_rule="single_shell",
     broadphase=True,
     max_witness_indices=256,
+    search_strategy="best_first",
+    include_status_codes=True,
 ):
-    """Low-allocation summary reduction over cached rigid-sweep clearance checks.
+    """Aggregate cached rigid-sweep clearance checks without per-query dicts.
 
-    Returns aggregate counts, evaluation statistics, worst witnessed distance,
-    compact ``status_codes`` (0=clear, 1=violation, 2=unknown), and bounded
-    violation/unknown index lists without allocating one Python dict per query.
+    Returns counts, evaluation statistics, worst witnessed distance, bounded
+    violation/unknown index lists, and optional ``status_codes`` bytes
+    (0=clear, 1=violation, 2=unknown). Set ``include_status_codes=False`` when
+    only counts and bounded witness indices are needed.
     """
     if not isinstance(solid, bool):
         raise TypeError("solid must be a bool")
@@ -263,6 +268,8 @@ def verify_clearance_cached_batch_summary(
         raise TypeError("parallel must be a bool")
     if not isinstance(broadphase, bool):
         raise TypeError("broadphase must be a bool")
+    if not isinstance(include_status_codes, bool):
+        raise TypeError("include_status_codes must be a bool")
     packed = [
         (str(a), _coerce_pose(a0), _coerce_pose(a1),
          str(b), _coerce_pose(b0), _coerce_pose(b1))
@@ -271,6 +278,7 @@ def verify_clearance_cached_batch_summary(
     return verify_clearance_cached_batch_summary_native(
         packed, clearance, numerical_margin, time_tolerance, max_evaluations, parallel, solid,
         clearance_offsets, solid_rule, broadphase, max_witness_indices,
+        search_strategy, include_status_codes,
     )
 
 
